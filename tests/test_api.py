@@ -1,5 +1,6 @@
 """Проверки HTTP через приложение и SQLite, без сетевого источника изображений."""
 
+import json
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from openapi_spec_validator import validate
 
 from meandme.api import create_app
-from meandme.catalog import DEMO_CATALOG, demo_image
+from meandme.catalog import DEMO_CATALOG, CatalogItem, Dataset, demo_image
 from meandme.repository import MemoryJobRepository
 from meandme.storage import SQLiteJobRepository, sqlite_engine
 
@@ -351,3 +352,79 @@ def test_pending_limit_and_retry_order(database):
         }).json()["code"] == "idempotency_conflict"
     finally:
         http.close()
+
+
+@pytest.mark.parametrize(("size", "status"), [(8192, 202), (8193, 413)])
+def test_create_job_when_body_reaches_byte_limit_checks_boundary(client, size, status):
+    payload = json.dumps(INPUT).encode()
+    body = payload + b" " * (size - len(payload))
+    chunks = (body[index:index + 4096] for index in range(0, len(body), 4096))
+    headers = {**KEY, "Content-Type": "application/json; charset=utf-8"}
+
+    response = client.post("/jobs", content=chunks, headers=headers)
+
+    assert response.status_code == status
+    if status == 413:
+        assert response.json()["code"] == "request_too_large"
+        assert submit(client).status_code == 202
+    else:
+        assert response.headers["Location"] == f"/jobs/{response.json()['id']}"
+
+
+def test_create_job_when_conflicting_bodies_race_persists_only_winner(client, database):
+    barrier = Barrier(2, timeout=5)
+
+    def send(operation):
+        barrier.wait()
+        return submit(client, body={**INPUT, "operation": operation})
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        responses = list(workers.map(send, ("find_duplicates", "assess_quality")))
+
+    accepted, conflict = sorted(responses, key=lambda response: response.status_code)
+    assert accepted.status_code == 202
+    assert conflict.status_code == 409
+    assert conflict.json()["code"] == "idempotency_conflict"
+    created = accepted.json()
+    retry = submit(client, body={**INPUT, "operation": created["operation"]})
+    assert retry.status_code == 200 and retry.json()["id"] == created["id"]
+
+    engine = sqlite_engine(str(database))
+    try:
+        with engine.connect() as connection:
+            rows = connection.exec_driver_sql("SELECT id, operation FROM jobs").all()
+        assert rows == [(created["id"], created["operation"])]
+    finally:
+        engine.dispose()
+
+
+def test_job_when_image_source_raises_saves_safe_failure(database):
+    def read_image(asset):
+        if asset == "local-1/29":
+            raise TimeoutError("Внутренние подробности источника")
+        return demo_image(asset)
+
+    with ContractClient(create_app(read_image=read_image)) as http:
+        path = submit(http).headers["Location"]
+
+        failed = job_state(http, path, "failed")
+        report = http.get(f"{path}/result")
+
+        assert failed["error"] == {
+            "code": "internal_error", "message": "Ошибка выполнения анализа", "details": [],
+        }
+        assert report.status_code == 409
+        assert report.json()["details"] == [{"field": "job.error.code", "reason": "internal_error"}]
+        assert http.get("/health").status_code == 200
+
+
+def test_create_job_when_dataset_misconfigured_returns_retryable_error(database):
+    broken = Dataset("test", (CatalogItem("copy", copy_of="missing"),))
+
+    with ContractClient(create_app(catalog={"demo-01": broken})) as http:
+        refused = submit(http)
+        assert refused.status_code == 503
+        assert refused.json()["code"] == "catalog_unavailable"
+
+    with ContractClient(create_app()) as healthy:
+        assert submit(healthy).status_code == 202

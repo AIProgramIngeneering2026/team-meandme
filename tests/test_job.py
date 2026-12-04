@@ -26,7 +26,7 @@ def successful_result():
     return {"status": "ok", "operation": "find_duplicates", "data": {"image_count": 1, "groups": []}}
 
 
-def test_job_from_creation_to_success(dispatcher, request_with_duplicates):
+def test_job_when_dispatcher_succeeds_saves_result(dispatcher, request_with_duplicates):
     job = AnalysisJob("find_duplicates", "demo-01")
     initial = job.snapshot()
     assert initial.state == JobState.CREATED
@@ -52,7 +52,7 @@ def test_job_from_creation_to_success(dispatcher, request_with_duplicates):
     }
 
 
-def test_z1_two_starts_call_only_one_tool():
+def test_job_when_started_twice_calls_tool_once():
     job = AnalysisJob("test_tool", "demo-01")
     tool = BlockingTool()
     dispatcher = Dispatcher(Registry({"test_tool": tool}))
@@ -73,7 +73,7 @@ def test_z1_two_starts_call_only_one_tool():
     assert job.state == JobState.DONE
 
 
-def test_z2_recovery_ends_interrupted_job():
+def test_job_when_execution_is_interrupted_records_failure():
     class StoppedTool:
         def execute(self, request):
             raise SystemExit("Остановка процесса")
@@ -94,7 +94,7 @@ def test_z2_recovery_ends_interrupted_job():
     assert job.snapshot() == failed
 
 
-def test_z3_cancelled_job_cannot_finish_or_start(dispatcher, request_with_duplicates):
+def test_job_when_cancelled_rejects_start_and_result(dispatcher, request_with_duplicates):
     job = AnalysisJob("find_duplicates", "demo-01")
     job.cancel()
     cancelled = job.snapshot()
@@ -108,7 +108,7 @@ def test_z3_cancelled_job_cannot_finish_or_start(dispatcher, request_with_duplic
     assert job.snapshot() == cancelled
 
 
-def test_z4_failed_job_rejects_late_success():
+def test_job_when_failed_rejects_late_success():
     job = AnalysisJob("find_duplicates", "demo-01")
     job.start()
     job.fail(tool_error("invalid_image", "Файл повреждён"))
@@ -119,7 +119,7 @@ def test_z4_failed_job_rejects_late_success():
     assert job.snapshot() == failed
 
 
-def test_z5_success_before_running_is_rejected():
+def test_job_when_created_rejects_success():
     job = AnalysisJob("find_duplicates", "demo-01")
     initial = job.snapshot()
     with pytest.raises(InvalidTransition) as exc:
@@ -129,7 +129,7 @@ def test_z5_success_before_running_is_rejected():
     assert job.snapshot() == initial
 
 
-def test_z6_completed_job_cannot_run_again(dispatcher, request_with_duplicates):
+def test_job_when_completed_rejects_repeat_run(dispatcher, request_with_duplicates):
     job = AnalysisJob("find_duplicates", "demo-01")
     dispatcher.run(job, request_with_duplicates)
     done = job.snapshot()
@@ -139,7 +139,7 @@ def test_z6_completed_job_cannot_run_again(dispatcher, request_with_duplicates):
     assert job.snapshot() == done
 
 
-def test_cancellation_and_start_cannot_both_win():
+def test_job_when_start_and_cancel_race_allows_one_transition():
     job = AnalysisJob("find_duplicates", "demo-01")
     barrier = Barrier(2, timeout=5)
 
@@ -160,10 +160,92 @@ def test_cancellation_and_start_cannot_both_win():
     assert job.state == (JobState.RUNNING if started else JobState.CANCELLED)
 
 
-def test_saved_result_is_independent_of_returned_objects(dispatcher, request_with_duplicates):
+def test_job_when_result_copy_changes_preserves_saved_result(dispatcher, request_with_duplicates):
     job = AnalysisJob("find_duplicates", "demo-01")
     result = dispatcher.run(job, request_with_duplicates)
     result["data"]["groups"].clear()
     snapshot = job.snapshot()
     snapshot.result["data"]["groups"].clear()
     assert len(job.snapshot().result["data"]["groups"]) == 1
+
+
+@pytest.mark.parametrize("current", list(JobState), ids=lambda state: state.value)
+@pytest.mark.parametrize("target", [JobState.RUNNING, JobState.CANCELLED, JobState.DONE, JobState.FAILED],
+                         ids=lambda state: state.value)
+def test_job_when_transition_requested_matches_state_table(current, target):
+    allowed = {
+        (JobState.CREATED, JobState.RUNNING),
+        (JobState.CREATED, JobState.CANCELLED),
+        (JobState.RUNNING, JobState.DONE),
+        (JobState.RUNNING, JobState.FAILED),
+    }
+    error = tool_error("invalid_image", "Файл повреждён")
+    job = AnalysisJob("find_duplicates", "demo-01")
+    actions = {
+        JobState.RUNNING: job.start,
+        JobState.CANCELLED: job.cancel,
+        JobState.DONE: lambda: job.finish(successful_result()),
+        JobState.FAILED: lambda: job.fail(error),
+    }
+    if current in (JobState.DONE, JobState.FAILED):
+        job.start()
+    if current != JobState.CREATED:
+        actions[current]()
+    before = job.snapshot()
+
+    if (current, target) in allowed:
+        actions[target]()
+
+        after = job.snapshot()
+        assert after.state == target
+        assert after.id == before.id
+        assert (after.result is not None) == (target == JobState.DONE)
+        assert (after.error is not None) == (target == JobState.FAILED)
+        assert (after.finished_at is not None) == (target != JobState.RUNNING)
+    else:
+        with pytest.raises(InvalidTransition) as exc:
+            actions[target]()
+
+        assert exc.value.code == "invalid_transition"
+        assert exc.value.details == {"from": current.value, "to": target.value}
+        assert job.snapshot() == before
+
+
+@pytest.mark.parametrize("result", [
+    pytest.param(None, id="missing-result"),
+    pytest.param({"status": "ok", "operation": "assess_quality", "data": {}}, id="other-operation"),
+    pytest.param({"status": "ok", "operation": "find_duplicates", "data": []}, id="non-object-data"),
+])
+def test_job_when_success_result_invalid_remains_running(result):
+    job = AnalysisJob("find_duplicates", "demo-01")
+    job.start()
+    before = job.snapshot()
+
+    with pytest.raises(ValueError, match="нужен результат выбранной операции"):
+        job.finish(result)
+
+    assert job.snapshot() == before
+
+
+def test_job_when_failure_has_no_error_remains_running():
+    job = AnalysisJob("find_duplicates", "demo-01")
+    job.start()
+    before = job.snapshot()
+
+    with pytest.raises(ValueError, match="нужна причина ошибки"):
+        job.fail(None)
+
+    assert job.snapshot() == before
+
+
+def test_job_when_restore_input_changes_preserves_saved_error():
+    original = AnalysisJob("find_duplicates", "demo-01")
+    original.start()
+    original.fail(tool_error("invalid_image", "Файл повреждён", "images.a"))
+    saved = original.snapshot()
+
+    restored = AnalysisJob.restore(saved)
+    saved.error["details"].clear()
+
+    assert restored.snapshot() == original.snapshot()
+    assert restored.snapshot().error["details"][0]["field"] == "images.a"
