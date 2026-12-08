@@ -3,7 +3,7 @@
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 
@@ -13,7 +13,7 @@ from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
 from .analysis import DuplicateFinder, QualityAnalyzer
-from .catalog import DEMO_CATALOG, Dataset, demo_image
+from .catalog import Dataset, ImageReader, configured_catalog, configured_reader
 from .dispatch import Dispatcher, Registry
 from .repository import JobRecord, JobRepository, StorageUnavailable
 from .runner import JobRunner
@@ -152,9 +152,13 @@ def _job_view(record: JobRecord) -> dict[str, object]:
 def create_app(
     *,
     repository: JobRepository | None = None,
-    catalog: Mapping[str, Dataset] = DEMO_CATALOG,
-    read_image: Callable[[str], bytes] = demo_image,
+    catalog: Mapping[str, Dataset] | None = None,
+    read_image: ImageReader | None = None,
 ) -> FastAPI:
+    if catalog is None:
+        catalog = configured_catalog()
+    if read_image is None:
+        read_image = configured_reader()
     engine = None
     if repository is None:
         engine = sqlite_engine()

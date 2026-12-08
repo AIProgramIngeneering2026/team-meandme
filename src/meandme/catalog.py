@@ -1,16 +1,19 @@
 """Демонстрационные наборы и подготовка входа для инструментов."""
 
+import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 
 from PIL import Image, ImageDraw
 
-from .contracts import MAX_IMAGES, AnalysisInput
+from .contracts import MAX_IMAGES, AnalysisInput, ImageError, ImageInput
 from .images import prepare_image
+from .source import PICSUM_BASE_URL, PICSUM_VERSION, DownloadedImage, PicsumImageSource, SourceError
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}")
+ImageReader = Callable[[str], bytes | DownloadedImage]
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,16 +43,36 @@ class Dataset:
             seen.add(item.image_id)
 
 
-DEMO_CATALOG = {
-    "demo-01": Dataset(
-        "local-1",
-        (
-            CatalogItem("photo-10", asset="local-1/10"),
-            CatalogItem("photo-29", asset="local-1/29"),
-            CatalogItem("photo-10-copy", copy_of="photo-10"),
-        ),
-    )
-}
+def _demo_dataset(version: str) -> Dataset:
+    return Dataset(version, (
+        CatalogItem("photo-10", asset=f"{version}/10"),
+        CatalogItem("photo-29", asset=f"{version}/29"),
+        CatalogItem("photo-10-copy", copy_of="photo-10"),
+    ))
+
+
+DEMO_CATALOG = {"demo-01": _demo_dataset("local-1")}
+PICSUM_CATALOG = {"demo-01": _demo_dataset(PICSUM_VERSION)}
+
+
+def configured_catalog() -> dict[str, Dataset]:
+    profile = os.environ.get("MEANDME_IMAGE_SOURCE", "local")
+    if profile == "local":
+        return DEMO_CATALOG
+    if profile == "picsum":
+        return PICSUM_CATALOG
+    raise ValueError("MEANDME_IMAGE_SOURCE принимает local или picsum")
+
+
+def configured_reader() -> ImageReader:
+    picsum = PicsumImageSource(os.environ.get("MEANDME_PICSUM_BASE_URL", PICSUM_BASE_URL))
+
+    def read_image(asset: str) -> bytes | DownloadedImage:
+        if asset.startswith(f"{PICSUM_VERSION}/"):
+            return picsum(asset)
+        return demo_image(asset)
+
+    return read_image
 
 
 def demo_image(asset: str) -> bytes:
@@ -64,17 +87,20 @@ def demo_image(asset: str) -> bytes:
         return data.getvalue()
 
 
-def load_dataset(
-    dataset: Dataset, analysis_version: str, read_image: Callable[[str], bytes]
-) -> AnalysisInput:
-    contents = {}
-    images = []
+def load_dataset(dataset: Dataset, analysis_version: str, read_image: ImageReader) -> AnalysisInput:
+    images: dict[str, ImageInput] = {}
     for item in dataset.items:
-        if item.copy_of is None:
-            assert item.asset is not None
-            contents[item.image_id] = read_image(item.asset)
-            content = contents[item.image_id]
+        if item.copy_of is not None:
+            image = replace(images[item.copy_of], image_id=item.image_id)
         else:
-            content = contents[item.copy_of]
-        images.append(prepare_image(item.image_id, content))
-    return AnalysisInput(tuple(images), analysis_version)
+            assert item.asset is not None
+            try:
+                downloaded = read_image(item.asset)
+            except SourceError as exc:
+                raise ImageError(exc.code, str(exc), f"images.{item.image_id}.content") from exc
+            if isinstance(downloaded, DownloadedImage):
+                image = prepare_image(item.image_id, downloaded.content, expected_format=downloaded.expected_format)
+            else:
+                image = prepare_image(item.image_id, downloaded)
+        images[item.image_id] = image
+    return AnalysisInput(tuple(images.values()), analysis_version)
