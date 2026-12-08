@@ -645,6 +645,7 @@ source = { editable = "." }
 dependencies = [
     { name = "alembic" },
     { name = "fastapi" },
+    { name = "httpx2" },
     { name = "numpy" },
     { name = "pillow" },
     { name = "sqlalchemy" },
@@ -653,7 +654,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx2" },
     { name = "jsonschema" },
     { name = "openapi-spec-validator" },
     { name = "pytest" },
@@ -665,6 +665,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.14,<2" },
     { name = "fastapi", specifier = ">=0.115,<1" },
+    { name = "httpx2", specifier = ">=2,<3" },
     { name = "numpy", specifier = ">=2,<3" },
     { name = "pillow", specifier = ">=11,<13" },
     { name = "sqlalchemy", specifier = ">=2,<3" },
@@ -673,7 +674,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx2", specifier = ">=2,<3" },
     { name = "jsonschema", specifier = "==4.23.0" },
     { name = "openapi-spec-validator", specifier = "==0.7.2" },
     { name = "pytest", specifier = ">=8,<10" },
