@@ -1,10 +1,9 @@
 """Фоновый обработчик очереди одного процесса."""
 
 import logging
-from collections.abc import Callable
 from threading import Event, Thread
 
-from .catalog import load_dataset
+from .catalog import ImageReader, load_dataset
 from .contracts import ImageError, tool_error
 from .dispatch import Dispatcher
 from .job import AnalysisJob, JobState
@@ -15,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 class JobRunner:
     def __init__(
-        self, repository: JobRepository, dispatcher: Dispatcher, read_image: Callable[[str], bytes]
+        self, repository: JobRepository, dispatcher: Dispatcher, read_image: ImageReader
     ):
         self.repository = repository
         self.dispatcher = dispatcher

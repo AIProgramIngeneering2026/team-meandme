@@ -91,12 +91,14 @@ def decoded_image(content: bytes, field: str) -> Iterator[Image.Image]:
             yield image
 
 
-def prepare_image(image_id: str, content: bytes) -> ImageInput:
+def prepare_image(image_id: str, content: bytes, *, expected_format: str | None = None) -> ImageInput:
     """Проверка файла на стороне вызывающего перед передачей в Tool."""
     _check_id(image_id, "image_id")
     field = f"images.{image_id}.content"
     _check_bytes(content, field)
     with decoded_image(content, field) as image:
+        if expected_format is not None and image.format != expected_format:
+            raise ImageError("invalid_image", "Формат изображения не соответствует Content-Type", field)
         width, height = image.size
         assert image.format is not None
         return ImageInput(image_id, content, image.format, width, height)
