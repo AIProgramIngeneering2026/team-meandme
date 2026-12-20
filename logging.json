@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "handlers": {
+    "console": {
+      "class": "logging.StreamHandler",
+      "stream": "ext://sys.stdout"
+    }
+  },
+  "loggers": {
+    "meandme.diagnostics": {"level": "INFO", "handlers": ["console"], "propagate": false},
+    "uvicorn": {"level": "INFO", "handlers": ["console"], "propagate": false},
+    "uvicorn.access": {"level": "WARNING", "propagate": false}
+  },
+  "root": {"level": "WARNING", "handlers": ["console"]}
+}
