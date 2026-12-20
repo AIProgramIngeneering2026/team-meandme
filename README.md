@@ -81,6 +81,9 @@ HTTP-запрос → Job в очереди → Runner → Dispatcher → Tool �
 | `GET /jobs/{id}` | Получить состояние, параметры и ошибку Job |
 | `GET /jobs/{id}/result` | Получить отчёт завершённого Job |
 | `POST /jobs/{id}/cancel` | Отменить ожидающий Job |
+| `POST /jobs/{id}/advice` | Запросить совет по результату поиска дубликатов |
+| `GET /jobs/{id}/advice` | Прочитать сохранённое предложение и решение |
+| `PUT /jobs/{id}/advice/{advice_id}/decision` | Сохранить решение оператора с комментарием |
 | `GET /health/live` | Проверить, отвечает ли приложение |
 | `GET /health/ready` | Проверить готовность БД и Runner |
 | `GET /health` | Проверить готовность через прежний адрес API |
@@ -128,6 +131,43 @@ curl -i http://127.0.0.1:8000/jobs \
 
 Ответ `202` содержит путь задания в заголовке `Location`. Вызовите `GET` по этому пути, а после состояния `done` добавьте к нему `/result`. Повтор исходного POST с тем же ключом и полями вернёт `200` и текущее состояние того же Job.
 
+## Демонстрация совета оператора
+
+Запустите приложение с SQLite по предыдущему разделу. Штатный mock встроен в сервис. Для демонстрации оставьте `MEANDME_IMAGE_SOURCE=local` и используйте `find_duplicates` из примера создания Job. Дождитесь `done`.
+
+1. Подставьте UUID из `Location` в `job_id`, проверьте `/result` и запросите совет.
+
+   ```sh
+   base=http://127.0.0.1:8000
+   job_id='UUID_задания'
+   curl -fsS "$base/jobs/$job_id/result"
+   curl -i -X POST "$base/jobs/$job_id/advice"
+   ```
+
+   В ответе на POST ожидаются `status: pending`, `decision: null` и `proposal.action: review_duplicate_groups`.
+
+2. Подставьте `id` из предложения в `advice_id` и запишите решение.
+
+   ```sh
+   advice_id='UUID_предложения'
+   curl -i -X PUT "$base/jobs/$job_id/advice/$advice_id/decision" \
+     -H 'Content-Type: application/json' \
+     -d '{"choice":"accept","comment":"Просмотрю группы вручную."}'
+   ```
+
+   Повтор той же команды возвращает исходное `decided_at`. При изменении комментария или выбора ответ — `409`.
+
+3. Перезапустите Uvicorn с той же БД и сравните ответы с предыдущими.
+
+   ```sh
+   curl -fsS "$base/jobs/$job_id/advice"
+   curl -fsS "$base/jobs/$job_id/result"
+   ```
+
+   Совет, решение и время сохраняются. Результат поиска остаётся прежним.
+
+[Контракт Tool, ошибки и журнал](docs/operator-advice.md) · [План изменения и откат](docs/p8-plan.md)
+
 ## Запуск тестов
 
 ```sh
@@ -164,6 +204,7 @@ uv run --python 3.12 --locked pytest tests/test_source.py
 - Практики 2–4: контракты, доменное ядро, API и хранение с миграциями.
 - Практики 5–6: автоматические тесты, CI, сетевой адаптер и fake-сервис.
 - Практика 7: структурированные логи, liveness и readiness, перенос на PostgreSQL и запуск через Compose.
+- Практика 8: предложение по поиску дубликатов, окончательное решение оператора и сохранение истории.
 
 ## Проверка контракта
 
