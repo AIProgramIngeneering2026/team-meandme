@@ -1,13 +1,9 @@
 """Выбор исполнителя и выполнение Job над подготовленными изображениями."""
 
-import logging
 from collections.abc import Mapping
 
 from .contracts import AnalysisInput, Tool, ToolResult, tool_error
 from .job import AnalysisJob
-
-logger = logging.getLogger(__name__)
-
 
 class UnknownOperation(LookupError):
     def __init__(self, operation: str):
@@ -50,9 +46,8 @@ class Dispatcher:
                     and isinstance(error["details"], list)
                 ):
                     return result
-            logger.error("Tool вернул ответ вне контракта для %s", operation)
         except Exception:
-            logger.exception("Сбой при выполнении %s", operation)
+            pass
         return {"status": "error", "error": tool_error("internal_error", "Ошибка выполнения анализа")}
 
     def run(self, job: AnalysisJob, request: AnalysisInput) -> ToolResult:

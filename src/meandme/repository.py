@@ -25,6 +25,10 @@ class StorageUnavailable(RuntimeError):
     pass
 
 
+class StorageDisconnected(StorageUnavailable):
+    """Временный отказ соединения, после которого Runner восстанавливает очередь."""
+
+
 class JobTransaction(Protocol):
     def get(self, job_id: UUID) -> JobRecord | None: ...
     def by_key(self, key: str) -> JobRecord | None: ...

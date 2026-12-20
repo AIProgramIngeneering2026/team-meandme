@@ -5,6 +5,7 @@ from uuid import UUID
 
 from .catalog import Dataset
 from .contracts import ANALYSIS_VERSION, ToolSuccess, tool_error
+from .diagnostics import job_event
 from .dispatch import Registry, UnknownOperation
 from .job import AnalysisJob, InvalidTransition, JobState
 from .repository import JobRecord, JobRepository
@@ -99,4 +100,5 @@ class JobService:
                 ) from exc
             snapshot = job.snapshot()
             transaction.save(snapshot, record.job.state)
-            return JobRecord(snapshot, record.key, record.dataset, record.analysis_version, record.correlation_id)
+        job_event("job.finished", record, snapshot.state)
+        return JobRecord(snapshot, record.key, record.dataset, record.analysis_version, record.correlation_id)
