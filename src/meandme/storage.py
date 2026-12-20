@@ -1,6 +1,5 @@
-"""SQLite-адаптер для JobRepository. Схемой управляет Alembic."""
+"""SQLAlchemy-адаптер JobRepository для PostgreSQL и прежней SQLite."""
 
-import logging
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -9,14 +8,12 @@ from datetime import datetime
 from uuid import UUID
 
 import sqlalchemy as sa
-from sqlalchemy.engine import Connection, Engine, RowMapping, URL
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.engine import Connection, Engine, RowMapping, URL, make_url
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from .catalog import CatalogItem, Dataset
 from .job import JobSnapshot, JobState
-from .repository import JobRecord, JobTransaction, StorageUnavailable
-
-logger = logging.getLogger(__name__)
+from .repository import JobRecord, JobTransaction, StorageDisconnected, StorageUnavailable
 
 jobs = sa.table(
     "jobs",
@@ -39,10 +36,46 @@ jobs = sa.table(
 
 def sqlite_engine(path: str | None = None) -> Engine:
     database = path if path is not None else os.environ.get("MEANDME_DB", "meandme.sqlite3")
-    return sa.create_engine(URL.create("sqlite+pysqlite", database=database), connect_args={"timeout": 5})
+    return sa.create_engine(
+        URL.create("sqlite+pysqlite", database=database),
+        connect_args={"timeout": 5},
+        hide_parameters=True,
+    )
 
 
-class SQLiteJobRepository:
+def configured_engine() -> Engine:
+    database_url = os.environ.get("MEANDME_DATABASE_URL")
+    if not database_url:
+        return sqlite_engine()
+    url = make_url(database_url)
+    if url.drivername != "postgresql+psycopg":
+        raise ValueError("MEANDME_DATABASE_URL требует схему postgresql+psycopg")
+    return sa.create_engine(
+        url, isolation_level="READ COMMITTED", pool_pre_ping=True,
+        connect_args={"connect_timeout": 2}, hide_parameters=True,
+    )
+
+
+def serialize_writes(connection: Connection) -> None:
+    # Одна транзакция должна видеть все предыдущие записи очереди и ключей.
+    if connection.dialect.name == "sqlite":
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    else:
+        connection.exec_driver_sql("SELECT pg_advisory_xact_lock(726715, 1)")
+
+
+def _lost_connection(exc: SQLAlchemyError) -> bool:
+    if not isinstance(exc, DBAPIError):
+        return False
+    state = getattr(exc.orig, "sqlstate", None)
+    # psycopg не возвращает SQLSTATE, если TCP-соединение не удалось установить.
+    return exc.connection_invalidated or (
+        isinstance(exc, sa.exc.OperationalError)
+        and (state is None or state.startswith("08") or state in {"57P01", "57P02", "57P03"})
+    )
+
+
+class SQLJobRepository:
     def __init__(self, engine: Engine):
         self.engine = engine
 
@@ -51,11 +84,11 @@ class SQLiteJobRepository:
         try:
             with self.engine.begin() as connection:
                 if write:
-                    # Блокируем запись до чтения ключа или состояния, в том числе в других соединениях.
-                    connection.exec_driver_sql("BEGIN IMMEDIATE")
-                yield _SQLiteTransaction(connection)
+                    serialize_writes(connection)
+                yield _SQLTransaction(connection)
         except SQLAlchemyError as exc:
-            logger.exception("Ошибка хранилища Job")
+            if self.engine.dialect.name == "postgresql" and _lost_connection(exc):
+                raise StorageDisconnected("Соединение с хранилищем прервано") from exc
             raise StorageUnavailable("Хранилище недоступно") from exc
 
     def check(self) -> None:
@@ -63,7 +96,10 @@ class SQLiteJobRepository:
             transaction.pending_count()
 
 
-class _SQLiteTransaction:
+SQLiteJobRepository = SQLJobRepository
+
+
+class _SQLTransaction:
     def __init__(self, connection: Connection):
         self._connection = connection
 

@@ -5,11 +5,10 @@ from threading import Event, Thread
 
 from .catalog import ImageReader, load_dataset
 from .contracts import ImageError, tool_error
+from .diagnostics import event, job_event
 from .dispatch import Dispatcher
 from .job import AnalysisJob, JobState
-from .repository import JobRepository, StorageUnavailable
-
-logger = logging.getLogger(__name__)
+from .repository import JobRepository, StorageDisconnected, StorageUnavailable
 
 
 class JobRunner:
@@ -20,29 +19,40 @@ class JobRunner:
         self.dispatcher = dispatcher
         self.read_image = read_image
         self._stop = Event()
+        self._ready = Event()
         self._thread: Thread | None = None
 
     @property
     def ready(self) -> bool:
-        return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
+        return self._ready.is_set() and self._thread is not None and self._thread.is_alive()
 
     def start(self) -> None:
-        self.recover()
         self._stop.clear()
+        self._ready.clear()
+        try:
+            self.recover()
+        except StorageDisconnected:
+            event("runner.storage_disconnected", logging.WARNING)
+        else:
+            self._ready.set()
         self._thread = Thread(target=self._work, name="meandme-runner")
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._ready.clear()
         if self._thread is not None:
             self._thread.join()
 
     def recover(self) -> None:
         with self.repository.transaction(write=True) as transaction:
-            for record in transaction.running():
+            interrupted = transaction.running()
+            for record in interrupted:
                 job = AnalysisJob.restore(record.job)
                 job.mark_interrupted()
                 transaction.save(job.snapshot(), JobState.RUNNING)
+        for record in interrupted:
+            job_event("job.finished", record, JobState.FAILED, "execution_interrupted")
 
     def run_next(self) -> bool:
         with self.repository.transaction() as transaction:
@@ -55,15 +65,13 @@ class JobRunner:
             job = AnalysisJob.restore(record.job)
             job.start()
             transaction.save(job.snapshot(), JobState.CREATED)
+        job_event("job.started", record, JobState.RUNNING)
 
         try:
             request = load_dataset(record.dataset, record.analysis_version, self.read_image)
         except ImageError as exc:
             job.fail(exc.error)
         except Exception:
-            logger.exception(
-                "Сбой подготовки набора job_id=%s correlation_id=%s", record.job.id, record.correlation_id
-            )
             job.fail(tool_error("internal_error", "Ошибка выполнения анализа"))
         else:
             result = self.dispatcher.execute(job.operation, request)
@@ -72,16 +80,30 @@ class JobRunner:
             else:
                 job.fail(result["error"])
 
+        snapshot = job.snapshot()
         with self.repository.transaction(write=True) as transaction:
-            transaction.save(job.snapshot(), JobState.RUNNING)
+            transaction.save(snapshot, JobState.RUNNING)
+        job_event("job.finished", record, snapshot.state, snapshot.error["code"] if snapshot.error else None)
         return True
 
     def _work(self) -> None:
         try:
             while not self._stop.is_set():
-                if not self.run_next():
-                    self._stop.wait(0.2)
+                try:
+                    if not self._ready.is_set():
+                        self.recover()
+                        self._ready.set()
+                        event("runner.storage_restored")
+                    if not self.run_next():
+                        self._stop.wait(0.2)
+                except StorageDisconnected:
+                    if self._ready.is_set():
+                        event("runner.storage_disconnected", logging.WARNING)
+                    self._ready.clear()
+                    self._stop.wait(0.5)
         except StorageUnavailable:
-            logger.error("Обработчик остановлен после сбоя записи или чтения БД")
+            event("runner.stopped", logging.ERROR, error_code="storage_unavailable")
         except Exception:
-            logger.exception("Обработчик остановлен после непредвиденного сбоя")
+            event("runner.stopped", logging.ERROR, error_code="internal_error")
+        finally:
+            self._ready.clear()

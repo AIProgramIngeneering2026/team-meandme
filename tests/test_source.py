@@ -1,5 +1,6 @@
 """HTTP-интеграция Job с управляемым сервером вместо Picsum."""
 
+import json
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -169,14 +170,25 @@ def test_job_retries_temporary_http_failure_then_finishes(fake_picsum, monkeypat
     assert requests == [FIRST, FIRST, SECOND]
 
 
-def test_job_stops_after_two_retries(fake_picsum, monkeypatch):
+def test_job_stops_after_two_retries(fake_picsum, monkeypatch, caplog):
     base_url, replies, requests = fake_picsum
     replies[FIRST].extend([Reply(503), Reply(503), Reply(503), jpeg(10)])
 
-    job, result = run_job(monkeypatch, base_url, retry_delays=(0.01, 0.02))
+    with caplog.at_level("INFO", logger="meandme.diagnostics"):
+        job, result = run_job(monkeypatch, base_url)
 
     assert_failed(job, result, "source_unavailable")
     assert requests == [FIRST, FIRST, FIRST]
+    entries = [json.loads(record.getMessage()) for record in caplog.records
+               if record.name == "meandme.diagnostics"]
+    linked = [entry for entry in entries if entry.get("job_id") == job["id"]]
+    assert any(entry["route"] == "/jobs" and entry["status"] == 202
+               for entry in linked if entry["event"] == "http.request_finished")
+    events = [entry for entry in linked if entry["event"].startswith("job.")]
+    assert [(entry["event"], entry["error_code"]) for entry in events] == [
+        ("job.started", None), ("job.finished", "source_unavailable"),
+    ]
+    assert all(entry["correlation_id"] == job["correlation_id"] for entry in events)
 
 
 def test_job_times_out_while_reading_slow_body(fake_picsum, monkeypatch):

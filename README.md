@@ -73,7 +73,7 @@ HTTP-запрос → Job в очереди → Runner → Dispatcher → Tool �
 
 ## Стек и API
 
-Прототип использует Python 3.12, FastAPI, Pillow, NumPy, SQLAlchemy, SQLite и Alembic. Тесты запускаются через pytest. Переход на PostgreSQL и Docker Compose запланирован к практике 7.
+Сервис использует Python 3.12, FastAPI, Pillow, NumPy, SQLAlchemy, PostgreSQL и Alembic. SQLite используется в быстрых тестах и для переноса данных из прежней версии.
 
 | Метод и путь | Назначение |
 |---|---|
@@ -81,25 +81,40 @@ HTTP-запрос → Job в очереди → Runner → Dispatcher → Tool �
 | `GET /jobs/{id}` | Получить состояние, параметры и ошибку Job |
 | `GET /jobs/{id}/result` | Получить отчёт завершённого Job |
 | `POST /jobs/{id}/cancel` | Отменить ожидающий Job |
-| `GET /health` | Проверить приложение и доступность БД |
+| `GET /health/live` | Проверить, отвечает ли приложение |
+| `GET /health/ready` | Проверить готовность БД и Runner |
+| `GET /health` | Проверить готовность через прежний адрес API |
 
 Машиночитаемый контракт — [OpenAPI](docs/api/openapi.yaml), пояснения — [правила HTTP API](docs/api/README.md). Критерии приёмки приведены в [требованиях](docs/requirements.md).
 
-## Локальный запуск
+## Запуск через Docker Compose
+
+Из корня клона с запущенным Docker:
+
+```sh
+docker compose up --build -d --wait
+curl -fsS http://127.0.0.1:8000/health/ready
+```
+
+Compose запускает PostgreSQL и приложение, которое применяет миграции Alembic перед запуском API. Синтетический набор `demo-01` доступен сразу. Настройки порта и источника показаны в [.env.example](.env.example). Завершите запуск командой `docker compose down`. Данные PostgreSQL сохраняются в именованном томе.
+
+`/health/live` возвращает `200`, пока отвечает HTTP-процесс. `/health/ready` возвращает `200`, если БД доступна и Runner готов. При остановке БД возвращает `503`, после восстановления связи снова `200`. [Команды проверки, журнал и перенос из SQLite](docs/diagnostics.md)
+
+## Запуск с SQLite для разработки
 
 Из корня репозитория с установленным `uv`:
 
 ```sh
 uv run --python 3.12 --locked alembic upgrade head
-uv run --python 3.12 --locked uvicorn meandme.api:create_app --factory --host 127.0.0.1 --port 8000 --workers 1
+uv run --python 3.12 --locked uvicorn meandme.api:create_app --factory --host 127.0.0.1 --port 8000 --workers 1 --no-access-log --log-config logging.json
 ```
 
-По умолчанию используется файл `meandme.sqlite3` в текущей папке. Для другого файла задайте один и тот же `MEANDME_DB` при миграции и запуске. Для сохранения результатов после перезапуска используйте тот же файл. Прототип рассчитан на один процесс Uvicorn и один Runner.
+При запуске вне Compose задайте одинаковый `MEANDME_DATABASE_URL` для Alembic и приложения. Если переменная пустая, используется `MEANDME_DB` или файл `meandme.sqlite3` в текущей папке. Сервис рассчитан на один процесс Uvicorn и один Runner.
 
 `MEANDME_IMAGE_SOURCE` по умолчанию имеет значение `local`. В этом режиме `demo-01` использует два синтетических JPEG и копию первого. Для запуска с Lorem Picsum используйте тот же набор и задайте профиль при старте Uvicorn.
 
 ```sh
-MEANDME_IMAGE_SOURCE=picsum uv run --python 3.12 --locked uvicorn meandme.api:create_app --factory --host 127.0.0.1 --port 8000 --workers 1
+MEANDME_IMAGE_SOURCE=picsum uv run --python 3.12 --locked uvicorn meandme.api:create_app --factory --host 127.0.0.1 --port 8000 --workers 1 --no-access-log --log-config logging.json
 ```
 
 Для управляемого источника задайте `MEANDME_PICSUM_BASE_URL`. Значение по умолчанию — `https://picsum.photos`.
@@ -127,7 +142,7 @@ uv run --python 3.12 --locked pytest --cov --cov-report=term-missing
 
 Команда завершается с ошибкой, если покрытие пакета `meandme` с учётом ветвлений опустилось ниже 95%. Отчёт показывает пропущенные строки и ветви.
 
-Тесты используют локальные JPEG/PNG и временные файлы SQLite. Они проверяют HTTP-ответы по OpenAPI, миграцию пустой БД, повтор с ключом, восстановление после перезапуска и откат при сбое записи результата. Сквозной тест поднимает отдельный Uvicorn на локальном интерфейсе. [Стратегия тестирования](docs/testing.md)
+Тесты используют локальные JPEG/PNG и временные файлы SQLite. Они проверяют HTTP-ответы по OpenAPI, миграцию пустой БД, повтор с ключом, восстановление после перезапуска и откат при сбое записи результата. Для интеграционного теста PostgreSQL задайте `MEANDME_TEST_POSTGRES_URL` с адресом отдельной тестовой БД. В CI эта БД запускается автоматически. Сквозной тест поднимает отдельный Uvicorn на локальном интерфейсе. [Стратегия тестирования](docs/testing.md)
 
 Тесты практики 6 поднимают управляемый HTTP-сервер на loopback и входят в полный прогон GitHub Actions. Для отдельного прогона достаточно одной команды из корня чистого клона. [Контракт Picsum и регрессия](docs/testing.md#интеграция-с-picsum)
 
@@ -148,9 +163,7 @@ uv run --python 3.12 --locked pytest tests/test_source.py
 - Практика 1: README, требования, backlog в Issues, правила работы и заявка на тему.
 - Практики 2–4: контракты, доменное ядро, API и хранение с миграциями.
 - Практики 5–6: автоматические тесты, CI, сетевой адаптер и fake-сервис.
-- К практике 7: расширенная диагностика, конфигурация из окружения, PostgreSQL и запуск из чистого клона.
-
-Для приложения запланирован запуск через `docker compose up --build`.
+- Практика 7: структурированные логи, liveness и readiness, перенос на PostgreSQL и запуск через Compose.
 
 ## Проверка контракта
 

@@ -13,6 +13,20 @@ jobs:
     name: Tests and coverage
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: meandme
+          POSTGRES_USER: meandme
+          POSTGRES_PASSWORD: ci-local
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U meandme -d meandme"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 10
+        ports:
+          - 5432/tcp
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -23,6 +37,8 @@ jobs:
           version: "0.12.15"
 
       - name: Run tests and enforce coverage
+        env:
+          MEANDME_TEST_POSTGRES_URL: postgresql+psycopg://meandme:ci-local@127.0.0.1:${{ job.services.postgres.ports[5432] }}/meandme
         run: uv run --python 3.12 --locked pytest --cov --cov-report=term-missing
 
       - name: Check OpenAPI examples

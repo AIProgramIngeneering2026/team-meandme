@@ -14,13 +14,12 @@ from starlette.responses import JSONResponse
 
 from .analysis import DuplicateFinder, QualityAnalyzer
 from .catalog import Dataset, ImageReader, configured_catalog, configured_reader
+from .diagnostics import event, request_finished
 from .dispatch import Dispatcher, Registry
 from .repository import JobRecord, JobRepository, StorageUnavailable
 from .runner import JobRunner
 from .service import JobError, JobService
-from .storage import SQLiteJobRepository, sqlite_engine
-
-logger = logging.getLogger(__name__)
+from .storage import SQLJobRepository, configured_engine
 
 MAX_REQUEST_BYTES = 8192
 KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -51,6 +50,7 @@ ERROR_STATUS = {
 
 def _error_response(request: Request, error: JobError, headers=None) -> JSONResponse:
     correlation_id = str(request.state.correlation_id)
+    request.state.error_code = error.error["code"]
     return JSONResponse(
         {**error.error, "correlation_id": correlation_id},
         status_code=ERROR_STATUS[error.error["code"]],
@@ -121,10 +121,11 @@ async def _create_parameters(request: Request) -> tuple[str, str, str]:
     return keys[0], dataset_id, operation
 
 
-def _job_id(id: str) -> UUID:
+def _job_id(request: Request, id: str) -> UUID:
     try:
         job_id = UUID(id)
         if str(job_id) == id.lower():
+            request.state.job_id = job_id
             return job_id
     except ValueError:
         pass
@@ -161,8 +162,8 @@ def create_app(
         read_image = configured_reader()
     engine = None
     if repository is None:
-        engine = sqlite_engine()
-        repository = SQLiteJobRepository(engine)
+        engine = configured_engine()
+        repository = SQLJobRepository(engine)
     registry = Registry({"find_duplicates": DuplicateFinder(), "assess_quality": QualityAnalyzer()})
     service = JobService(repository, registry, catalog)
     runner = JobRunner(repository, Dispatcher(registry), read_image)
@@ -172,7 +173,7 @@ def create_app(
         try:
             await run_in_threadpool(runner.start)
         except StorageUnavailable:
-            logger.error("Обработчик не запущен. Примените миграции и перезапустите сервис")
+            event("runner.start_failed", logging.ERROR, error_code="storage_unavailable")
         try:
             yield
         finally:
@@ -185,8 +186,18 @@ def create_app(
     @app.middleware("http")
     async def correlate(request: Request, call_next):
         request.state.correlation_id = uuid4()
-        response = await call_next(request)
+        request.state.job_id = None
+        request.state.error_code = None
+        try:
+            response = await call_next(request)
+        except Exception:
+            response = _error_response(request, JobError("internal_error", "Внутренняя ошибка"))
         response.headers["X-Correlation-ID"] = str(request.state.correlation_id)
+        request_finished(
+            request.state.correlation_id, request.state.job_id,
+            getattr(request.scope.get("route"), "path", None),
+            response.status_code, request.state.error_code,
+        )
         return response
 
     @app.exception_handler(JobError)
@@ -209,28 +220,24 @@ def create_app(
             error = JobError("internal_error", "Внутренняя ошибка")
         return _error_response(request, error, exc.headers)
 
-    @app.exception_handler(Exception)
-    async def unexpected_error(request: Request, exc: Exception):
-        logger.error("Ошибка HTTP correlation_id=%s", request.state.correlation_id, exc_info=exc)
-        return _error_response(request, JobError("internal_error", "Внутренняя ошибка"))
-
     @app.post("/jobs")
     async def create_job(request: Request):
         key, dataset_id, operation = await _create_parameters(request)
         record, created = await run_in_threadpool(
             service.create, key, dataset_id, operation, request.state.correlation_id
         )
+        request.state.job_id = record.job.id
         if created:
             return JSONResponse(_job_view(record), 202, {"Location": f"/jobs/{record.job.id}"})
         return _job_view(record)
 
     @app.get("/jobs/{id}")
-    def get_job(id: str):
-        return _job_view(service.get(_job_id(id)))
+    def get_job(id: str, request: Request):
+        return _job_view(service.get(_job_id(request, id)))
 
     @app.get("/jobs/{id}/result")
-    def get_result(id: str):
-        record, report = service.result(_job_id(id))
+    def get_result(id: str, request: Request):
+        record, report = service.result(_job_id(request, id))
         return {
             "job_id": str(record.job.id),
             "operation": report["operation"],
@@ -240,7 +247,7 @@ def create_app(
 
     @app.post("/jobs/{id}/cancel")
     async def cancel_job(id: str, request: Request):
-        job_id = _job_id(id)
+        job_id = _job_id(request, id)
         if "idempotency-key" in request.headers:
             raise JobError("invalid_request", "Отмена не принимает ключ", "header.Idempotency-Key")
         async for chunk in request.stream():
@@ -248,6 +255,11 @@ def create_app(
                 raise JobError("invalid_request", "Отмена вызывается без тела", "body")
         return _job_view(await run_in_threadpool(service.cancel, job_id))
 
+    @app.get("/health/live")
+    def get_liveness():
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
     @app.get("/health")
     def get_health():
         repository.check()

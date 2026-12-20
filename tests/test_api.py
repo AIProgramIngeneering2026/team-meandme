@@ -1,6 +1,7 @@
 """Проверки HTTP через приложение и SQLite, без сетевого источника изображений."""
 
 import json
+import os
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,7 @@ from openapi_spec_validator import validate
 
 from meandme.api import create_app
 from meandme.catalog import DEMO_CATALOG, CatalogItem, Dataset, demo_image
-from meandme.repository import MemoryJobRepository
+from meandme.repository import MemoryJobRepository, StorageDisconnected
 from meandme.storage import SQLiteJobRepository, sqlite_engine
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -211,7 +212,7 @@ def test_concurrent_replays_create_one_job_and_run_it_once(database):
     engine.dispose()
 
 
-def test_cancel_pending_and_reject_cancel_running(database):
+def test_cancel_pending_and_reject_cancel_running(database, caplog):
     started = Event()
     release = Event()
 
@@ -221,7 +222,9 @@ def test_cancel_pending_and_reject_cancel_running(database):
             raise TimeoutError("Тест не освободил обработчик")
         return demo_image(asset)
 
-    with ContractClient(create_app(read_image=hold_source)) as http:
+    with caplog.at_level("INFO", logger="meandme.diagnostics"), ContractClient(
+        create_app(read_image=hold_source)
+    ) as http:
         try:
             running = submit(http).headers["Location"]
             assert started.wait(5)
@@ -241,6 +244,13 @@ def test_cancel_pending_and_reject_cancel_running(database):
             release.set()
         job_state(http, running, "done")
         assert http.get(pending).json() == cancelled
+    events = [json.loads(record.getMessage()) for record in caplog.records
+              if record.name == "meandme.diagnostics"]
+    cancelled_events = [event for event in events if event["event"].startswith("job.")
+                        and event["job_id"] == cancelled["id"]]
+    assert [(event["event"], event["outcome"], event["correlation_id"]) for event in cancelled_events] == [
+        ("job.finished", "cancelled", cancelled["correlation_id"]),
+    ]
 
 
 def test_failed_job_has_no_successful_result(database):
@@ -283,6 +293,107 @@ def test_internal_errors_hide_diagnostics():
     assert response.json()["code"] == "internal_error"
     assert "private" not in response.text and "SELECT" not in response.text
     UUID(response.headers["X-Correlation-ID"])
+
+
+@pytest.mark.parametrize(("state", "code"), [("done", None), ("failed", "internal_error")])
+def test_job_and_http_events_share_job_id_and_exclude_input(caplog, state, code):
+    secret = "artificial-secret-p7"
+
+    def read_image(asset):
+        if code:
+            raise RuntimeError(secret)
+        return demo_image(asset)
+
+    with caplog.at_level("INFO", logger="meandme.diagnostics"), ContractClient(
+        create_app(repository=MemoryJobRepository(), read_image=read_image)
+    ) as http:
+        rejected = submit(http, key={"Idempotency-Key": secret}, body={**INPUT, "operation": secret})
+        assert rejected.status_code == 422
+        assert http.get(f"/{secret}").status_code == 404
+        created = submit(http, key={"Idempotency-Key": secret, "Authorization": f"Bearer {secret}"})
+        job_state(http, created.headers["Location"], state)
+        checked = http.get(created.headers["Location"])
+        replay = submit(http, key={"Idempotency-Key": secret})
+
+    entries = [json.loads(record.getMessage()) for record in caplog.records
+               if record.name == "meandme.diagnostics"]
+    job_id = created.json()["id"]
+    related = [entry for entry in entries if entry.get("job_id") == job_id]
+    request_ids = [response.headers["X-Correlation-ID"] for response in (created, checked, replay)]
+    assert len(set(request_ids)) == 3
+    for request_id in request_ids:
+        assert any(row["event"] == "http.request_finished" and row["correlation_id"] == request_id
+                   for row in related)
+    events = [entry for entry in related if entry["event"].startswith("job.")]
+    assert [(entry["event"], entry["outcome"], entry["error_code"]) for entry in events] == [
+        ("job.started", "running", None), ("job.finished", state, code),
+    ]
+    assert all(entry["correlation_id"] == request_ids[0] and entry["operation"] == INPUT["operation"]
+               and entry["timestamp"] and entry["level"] for entry in events)
+    assert checked.json()["correlation_id"] == replay.json()["correlation_id"] == request_ids[0]
+    assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("connected_at_start", [False, True])
+def test_readiness_recovers_without_restarting_app(caplog, connected_at_start):
+    connected = Event()
+    if connected_at_start:
+        connected.set()
+
+    class SwitchableRepository(MemoryJobRepository):
+        def transaction(self, *, write=False):
+            self.check()
+            return super().transaction(write=write)
+
+        def check(self):
+            if not connected.is_set():
+                raise StorageDisconnected("Тестовая потеря соединения")
+
+    with ContractClient(create_app(repository=SwitchableRepository())) as http:
+        if connected_at_start:
+            assert http.get("/health/ready").status_code == 200
+            connected.clear()
+        assert http.get("/health/ready").status_code == 503
+        assert http.get("/health/live").json() == {"status": "ok"}
+        deadline = monotonic() + 3
+        while "runner.storage_disconnected" not in caplog.text:
+            assert monotonic() < deadline
+            sleep(0.02)
+        connected.set()
+        deadline = monotonic() + 3
+        while http.get("/health/ready").status_code != 200:
+            assert monotonic() < deadline
+            sleep(0.02)
+        assert http.get("/health").status_code == 200
+
+
+def test_postgres_migrations_and_concurrent_idempotency(monkeypatch):
+    database_url = os.environ.get("MEANDME_TEST_POSTGRES_URL")
+    if not database_url:
+        pytest.skip("Для теста требуется отдельная PostgreSQL в MEANDME_TEST_POSTGRES_URL")
+    monkeypatch.setenv("MEANDME_DATABASE_URL", database_url)
+    config = Config(str(ROOT / "alembic.ini"))
+    command.upgrade(config, "head")
+    command.upgrade(config, "head")
+    key = {"Idempotency-Key": f"p7-{uuid4()}"}
+    barrier = Barrier(2)
+
+    with ContractClient(create_app()) as http:
+        def send():
+            barrier.wait(timeout=5)
+            return submit(http, key=key)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            requests = [workers.submit(send) for _ in range(2)]
+            responses = [request.result(timeout=10) for request in requests]
+        assert sorted(response.status_code for response in responses) == [200, 202]
+        first, second = [response.json()["id"] for response in responses]
+        assert first == second
+        completed = job_state(http, f"/jobs/{first}", "done")
+
+    with ContractClient(create_app()) as restarted:
+        assert restarted.get(f"/jobs/{first}").json() == completed
+        assert restarted.get(f"/jobs/{first}/result").json()["data"]["image_count"] == 3
 
 
 def test_result_write_rolls_back_and_restart_recovers_jobs(database):

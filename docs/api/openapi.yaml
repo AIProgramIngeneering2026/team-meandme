@@ -939,7 +939,7 @@ paths:
       summary: Проверить готовность БД и обработчика
       description: До завершения проверки старых Job, при отказе БД или остановленном
         Runner возвращается 503. Адреса БД и секреты не раскрываются.
-      responses:
+      responses: &readiness_responses
         '200':
           description: БД и Runner готовы.
           headers:
@@ -1013,6 +1013,36 @@ paths:
                     message: Внутренняя ошибка
                     details: []
                     correlation_id: 22222222-2222-4222-8222-222222222222
+  /health/ready:
+    get:
+      operationId: getReadiness
+      summary: Проверить готовность Worker и хранилища Job
+      responses: *readiness_responses
+  /health/live:
+    get:
+      operationId: getLiveness
+      summary: Проверить, отвечает ли приложение
+      description: Независимая от БД проверка HTTP-процесса.
+      responses:
+        '200':
+          description: Приложение отвечает.
+          headers:
+            X-Correlation-ID:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status:
+                    const: ok
+              examples:
+                live:
+                  value: {status: ok}
 components:
   schemas:
     Operation:
