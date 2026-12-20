@@ -37,7 +37,7 @@ class ContractClient(TestClient):
         route = next(
             (
                 definition for template, definition in SPEC["paths"].items()
-                if re.fullmatch(template.replace("{id}", "[^/]+"), path)
+                if re.fullmatch(re.sub(r"\{\w+\}", "[^/]+", template), path)
             ),
             {},
         )
@@ -49,6 +49,9 @@ class ContractClient(TestClient):
             assert response.status_code == (405 if route else 404)
             definition = SPEC["components"]["responses"][name]
 
+        if "$ref" in definition:
+            name = definition["$ref"].rsplit("/", 1)[-1]
+            definition = SPEC["components"]["responses"][name]
         assert response.headers["content-type"] == "application/json"
         for name, header in definition["headers"].items():
             Draft202012Validator(header["schema"], format_checker=FormatChecker()).validate(
@@ -274,9 +277,9 @@ def test_empty_database_requires_and_accepts_migrations(tmp_path, monkeypatch):
     command.upgrade(config, "head")
     command.upgrade(config, "head")
     engine = sqlite_engine(str(path))
-    assert set(sa.inspect(engine).get_table_names()) == {"alembic_version", "jobs"}
+    assert set(sa.inspect(engine).get_table_names()) == {"alembic_version", "jobs", "job_advice"}
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0001"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0002"
     engine.dispose()
     with ContractClient(create_app()) as http:
         assert http.get("/health").status_code == 200

@@ -3,7 +3,8 @@
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from threading import Lock
 from typing import Protocol
 from uuid import UUID
@@ -19,6 +20,21 @@ class JobRecord:
     dataset: Dataset
     analysis_version: str
     correlation_id: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorDecision:
+    choice: str
+    comment: str
+    decided_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class JobAdvice:
+    id: UUID
+    job_id: UUID
+    proposal: dict[str, object]
+    decision: OperatorDecision | None = None
 
 
 class StorageUnavailable(RuntimeError):
@@ -37,6 +53,9 @@ class JobTransaction(Protocol):
     def running(self) -> list[JobRecord]: ...
     def add(self, record: JobRecord) -> None: ...
     def save(self, snapshot: JobSnapshot, previous: JobState) -> None: ...
+    def get_advice(self, job_id: UUID) -> JobAdvice | None: ...
+    def add_advice(self, advice: JobAdvice) -> None: ...
+    def decide_advice(self, job_id: UUID, decision: OperatorDecision) -> None: ...
 
 
 class JobRepository(Protocol):
@@ -47,23 +66,26 @@ class JobRepository(Protocol):
 class MemoryJobRepository:
     def __init__(self) -> None:
         self._records: dict[UUID, JobRecord] = {}
+        self._advice: dict[UUID, JobAdvice] = {}
         self._lock = Lock()
 
     @contextmanager
     def transaction(self, *, write: bool = False) -> Iterator[JobTransaction]:
         with self._lock:
-            transaction = _MemoryTransaction(deepcopy(self._records))
+            transaction = _MemoryTransaction(deepcopy(self._records), deepcopy(self._advice))
             yield transaction
             if write:
                 self._records = transaction.records
+                self._advice = transaction.advice
 
     def check(self) -> None:
         pass
 
 
 class _MemoryTransaction:
-    def __init__(self, records: dict[UUID, JobRecord]):
+    def __init__(self, records: dict[UUID, JobRecord], advice: dict[UUID, JobAdvice]):
         self.records = records
+        self.advice = advice
 
     def get(self, job_id: UUID) -> JobRecord | None:
         return self.records.get(job_id)
@@ -96,3 +118,12 @@ class _MemoryTransaction:
         self.records[snapshot.id] = JobRecord(
             deepcopy(snapshot), record.key, record.dataset, record.analysis_version, record.correlation_id
         )
+
+    def get_advice(self, job_id: UUID) -> JobAdvice | None:
+        return self.advice.get(job_id)
+
+    def add_advice(self, advice: JobAdvice) -> None:
+        self.advice[advice.job_id] = deepcopy(advice)
+
+    def decide_advice(self, job_id: UUID, decision: OperatorDecision) -> None:
+        self.advice[job_id] = replace(self.advice[job_id], decision=decision)
