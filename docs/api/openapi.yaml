@@ -933,6 +933,81 @@ paths:
                     - field: job.state
                       reason: running
                     correlation_id: 22222222-2222-4222-8222-222222222222
+  /jobs/{id}/advice:
+    parameters:
+    - &adviceJobId
+      name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    post:
+      summary: Получить или создать совет к завершённому поиску дубликатов
+      description: Вызов без тела. Повтор возвращает сохранённое предложение и решение.
+      responses:
+        '200':
+          $ref: '#/components/responses/Advice'
+        '404':
+          $ref: '#/components/responses/AdviceError'
+        '409':
+          $ref: '#/components/responses/AdviceError'
+        '422':
+          $ref: '#/components/responses/AdviceError'
+        '500':
+          $ref: '#/components/responses/AdviceError'
+        '502':
+          $ref: '#/components/responses/AdviceError'
+        '503':
+          $ref: '#/components/responses/AdviceError'
+        '504':
+          $ref: '#/components/responses/AdviceError'
+    get:
+      summary: Прочитать сохранённое предложение и решение по Job
+      responses:
+        '200':
+          $ref: '#/components/responses/Advice'
+        '404':
+          $ref: '#/components/responses/AdviceError'
+        '422':
+          $ref: '#/components/responses/AdviceError'
+        '500':
+          $ref: '#/components/responses/AdviceError'
+        '503':
+          $ref: '#/components/responses/AdviceError'
+  /jobs/{id}/advice/{advice_id}/decision:
+    parameters:
+    - *adviceJobId
+    - name: advice_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    put:
+      summary: Записать окончательное решение оператора или получить сохранённое при точном повторе
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdviceDecisionInput'
+            example: {choice: accept, comment: Просмотрю группы вручную.}
+      responses:
+        '200':
+          $ref: '#/components/responses/Advice'
+        '400':
+          $ref: '#/components/responses/AdviceError'
+        '404':
+          $ref: '#/components/responses/AdviceError'
+        '409':
+          $ref: '#/components/responses/AdviceError'
+        '413':
+          $ref: '#/components/responses/AdviceError'
+        '415':
+          $ref: '#/components/responses/AdviceError'
+        '422':
+          $ref: '#/components/responses/AdviceError'
+        '500':
+          $ref: '#/components/responses/AdviceError'
+        '503':
+          $ref: '#/components/responses/AdviceError'
   /health:
     get:
       operationId: getHealth
@@ -1045,6 +1120,64 @@ paths:
                   value: {status: ok}
 components:
   schemas:
+    AdviceDecisionInput:
+      type: object
+      additionalProperties: false
+      required: [choice, comment]
+      properties:
+        choice: {type: string, enum: [accept, reject]}
+        comment: {type: string, minLength: 1, maxLength: 500, pattern: '\S'}
+    AdviceDecision:
+      type: object
+      additionalProperties: false
+      required: [choice, comment, decided_at]
+      properties:
+        choice: {type: string, enum: [accept, reject]}
+        comment: {type: string, minLength: 1, maxLength: 500, pattern: '\S'}
+        decided_at: {type: string, format: date-time}
+    AdviceProposal:
+      type: object
+      additionalProperties: false
+      required: [action, reason, evidence, confidence]
+      properties:
+        action: {type: string, enum: [review_duplicate_groups, close_review, investigate_failure]}
+        reason: {type: string, minLength: 1, maxLength: 500, pattern: '\S'}
+        confidence: {type: number, minimum: 0, maximum: 1}
+        evidence:
+          type: array
+          minItems: 1
+          maxItems: 3
+          items:
+            type: object
+            additionalProperties: false
+            required: [field, value]
+            properties:
+              field: {type: string, enum: [operation, state, duplicate_group_count, error_code]}
+              value: {type: [string, integer]}
+    JobAdvice:
+      type: object
+      additionalProperties: false
+      required: [id, job_id, status, proposal, decision]
+      properties:
+        id: {type: string, format: uuid}
+        job_id: {type: string, format: uuid}
+        status: {type: string, enum: [pending, decided]}
+        proposal:
+          $ref: '#/components/schemas/AdviceProposal'
+        decision:
+          oneOf:
+          - {type: 'null'}
+          - $ref: '#/components/schemas/AdviceDecision'
+      if:
+        properties:
+          status: {const: pending}
+      then:
+        properties:
+          decision: {type: 'null'}
+      else:
+        properties:
+          decision:
+            $ref: '#/components/schemas/AdviceDecision'
     Operation:
       type: string
       enum:
@@ -1092,6 +1225,12 @@ components:
           - job_failed
           - job_cancelled
           - job_not_cancellable
+          - advice_not_found
+          - advice_job_not_finished
+          - advice_decision_conflict
+          - advice_unsupported_operation
+          - advice_invalid
+          - advice_timeout
           - storage_unavailable
           - catalog_unavailable
           - service_busy
@@ -1464,6 +1603,32 @@ components:
       - $ref: '#/components/schemas/DuplicateReport'
       - $ref: '#/components/schemas/QualityReport'
   responses:
+    Advice:
+      description: Сохранённое предложение и отдельное решение оператора, если оно принято.
+      headers: &adviceCorrelation
+        X-Correlation-ID:
+          schema: {type: string, format: uuid}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/JobAdvice'
+          example:
+            id: 11111111-1111-4111-8111-111111111111
+            job_id: 22222222-2222-4222-8222-222222222222
+            status: pending
+            proposal:
+              action: review_duplicate_groups
+              reason: Просмотрите найденные группы одинаковых файлов.
+              evidence: [{field: duplicate_group_count, value: 1}]
+              confidence: 1
+            decision: null
+    AdviceError:
+      description: Анализ или запись не выполнены. Подробность содержится в поле code.
+      headers: *adviceCorrelation
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     RouteNotFound:
       description: Любой неизвестный путь, включая /jobs/{id}/restart.
       headers:
