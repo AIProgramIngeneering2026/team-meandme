@@ -12,11 +12,12 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
+from .advice import AdviceService, AdviceTool, MockAdviceTool, is_text
 from .analysis import DuplicateFinder, QualityAnalyzer
 from .catalog import Dataset, ImageReader, configured_catalog, configured_reader
 from .diagnostics import event, request_finished
 from .dispatch import Dispatcher, Registry
-from .repository import JobRecord, JobRepository, StorageUnavailable
+from .repository import JobAdvice, JobRecord, JobRepository, StorageUnavailable
 from .runner import JobRunner
 from .service import JobError, JobService
 from .storage import SQLJobRepository, configured_engine
@@ -29,18 +30,24 @@ ERROR_STATUS = {
     "invalid_json": 400,
     "route_not_found": 404,
     "job_not_found": 404,
+    "advice_not_found": 404,
     "method_not_allowed": 405,
     "idempotency_conflict": 409,
     "job_not_cancellable": 409,
     "result_not_ready": 409,
     "job_failed": 409,
     "job_cancelled": 409,
+    "advice_job_not_finished": 409,
+    "advice_decision_conflict": 409,
     "request_too_large": 413,
     "unsupported_media_type": 415,
     "invalid_request": 422,
     "unknown_operation": 422,
     "unknown_dataset": 422,
+    "advice_unsupported_operation": 422,
     "internal_error": 500,
+    "advice_invalid": 502,
+    "advice_timeout": 504,
     "storage_unavailable": 503,
     "catalog_unavailable": 503,
     "service_busy": 503,
@@ -71,7 +78,7 @@ def _invalid_constant(value: str) -> None:
     raise ValueError("В JSON нет таких числовых значений")
 
 
-async def _create_parameters(request: Request) -> tuple[str, str, str]:
+async def _json_body(request: Request) -> object:
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > MAX_REQUEST_BYTES:
@@ -91,7 +98,7 @@ async def _create_parameters(request: Request) -> tuple[str, str, str]:
         raise error
 
     try:
-        payload = json.loads(
+        return json.loads(
             body.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant
         )
     except (ValueError, RecursionError) as exc:
@@ -99,6 +106,9 @@ async def _create_parameters(request: Request) -> tuple[str, str, str]:
             "invalid_json", "Некорректный JSON", "body", "Проверьте синтаксис и уникальность имён полей"
         ) from exc
 
+
+async def _create_parameters(request: Request) -> tuple[str, str, str]:
+    payload = await _json_body(request)
     keys = request.headers.getlist("idempotency-key")
     details = []
     if len(keys) != 1 or not KEY_PATTERN.fullmatch(keys[0]):
@@ -150,11 +160,24 @@ def _job_view(record: JobRecord) -> dict[str, object]:
     }
 
 
+def _advice_view(advice: JobAdvice) -> dict[str, object]:
+    decision = advice.decision
+    return {
+        "id": str(advice.id), "job_id": str(advice.job_id),
+        "status": "pending" if decision is None else "decided",
+        "proposal": advice.proposal,
+        "decision": None if decision is None else {
+            "choice": decision.choice, "comment": decision.comment, "decided_at": decision.decided_at.isoformat(),
+        },
+    }
+
+
 def create_app(
     *,
     repository: JobRepository | None = None,
     catalog: Mapping[str, Dataset] | None = None,
     read_image: ImageReader | None = None,
+    advice_tool: AdviceTool | None = None,
 ) -> FastAPI:
     if catalog is None:
         catalog = configured_catalog()
@@ -166,6 +189,7 @@ def create_app(
         repository = SQLJobRepository(engine)
     registry = Registry({"find_duplicates": DuplicateFinder(), "assess_quality": QualityAnalyzer()})
     service = JobService(repository, registry, catalog)
+    advice = AdviceService(repository, service, MockAdviceTool() if advice_tool is None else advice_tool)
     runner = JobRunner(repository, Dispatcher(registry), read_image)
 
     @asynccontextmanager
@@ -254,6 +278,39 @@ def create_app(
             if chunk:
                 raise JobError("invalid_request", "Отмена вызывается без тела", "body")
         return _job_view(await run_in_threadpool(service.cancel, job_id))
+
+    @app.post("/jobs/{id}/advice")
+    async def analyze_job(id: str, request: Request):
+        job_id = _job_id(request, id)
+        async for chunk in request.stream():
+            if chunk:
+                raise JobError("invalid_request", "Анализ вызывается без тела", "body")
+        return _advice_view(await advice.analyze(job_id, request.state.correlation_id))
+
+    @app.get("/jobs/{id}/advice")
+    def get_advice(id: str, request: Request):
+        return _advice_view(advice.get(_job_id(request, id)))
+
+    @app.put("/jobs/{id}/advice/{advice_id}/decision")
+    async def decide_advice(id: str, advice_id: str, request: Request):
+        job_id = _job_id(request, id)
+        try:
+            proposal_id = UUID(advice_id)
+        except ValueError as exc:
+            raise JobError("invalid_request", "Неверный UUID предложения", "path.advice_id") from exc
+        if str(proposal_id) != advice_id.lower():
+            raise JobError("invalid_request", "Неверный UUID предложения", "path.advice_id")
+        payload = await _json_body(request)
+        if not isinstance(payload, dict) or payload.keys() != {"choice", "comment"}:
+            raise JobError("invalid_request", "Нужны только поля choice и comment", "body")
+        choice, comment = payload["choice"], payload["comment"]
+        if choice not in ("accept", "reject"):
+            raise JobError("invalid_request", "Выберите accept или reject", "body.choice")
+        if not is_text(comment, 500):
+            raise JobError("invalid_request", "Нужен непустой комментарий до 500 символов", "body.comment")
+        return _advice_view(await run_in_threadpool(
+            advice.decide, job_id, proposal_id, choice, comment, request.state.correlation_id,
+        ))
 
     @app.get("/health/live")
     def get_liveness():
