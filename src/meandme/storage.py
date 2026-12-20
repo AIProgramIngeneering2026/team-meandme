@@ -13,7 +13,9 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from .catalog import CatalogItem, Dataset
 from .job import JobSnapshot, JobState
-from .repository import JobRecord, JobTransaction, StorageDisconnected, StorageUnavailable
+from .repository import (
+    JobAdvice, JobRecord, JobTransaction, OperatorDecision, StorageDisconnected, StorageUnavailable,
+)
 
 jobs = sa.table(
     "jobs",
@@ -31,6 +33,17 @@ jobs = sa.table(
     sa.column("finished_at"),
     sa.column("result", sa.JSON(none_as_null=True)),
     sa.column("error", sa.JSON(none_as_null=True)),
+)
+
+
+job_advice = sa.table(
+    "job_advice",
+    sa.column("id"),
+    sa.column("job_id"),
+    sa.column("proposal", sa.JSON),
+    sa.column("decision_choice"),
+    sa.column("decision_comment"),
+    sa.column("decided_at"),
 )
 
 
@@ -160,6 +173,33 @@ class _SQLTransaction:
         )
         if updated.rowcount != 1:
             raise StorageUnavailable("Сохранённое состояние Job изменилось")
+
+
+    def get_advice(self, job_id: UUID) -> JobAdvice | None:
+        row = self._connection.execute(
+            sa.select(job_advice).where(job_advice.c.job_id == str(job_id))
+        ).mappings().one_or_none()
+        if row is None:
+            return None
+        decision = None
+        if row["decided_at"] is not None:
+            decision = OperatorDecision(
+                row["decision_choice"], row["decision_comment"], datetime.fromisoformat(row["decided_at"])
+            )
+        return JobAdvice(UUID(row["id"]), job_id, row["proposal"], decision)
+
+    def add_advice(self, advice: JobAdvice) -> None:
+        self._connection.execute(job_advice.insert().values(
+            id=str(advice.id), job_id=str(advice.job_id), proposal=advice.proposal,
+        ))
+
+    def decide_advice(self, job_id: UUID, decision: OperatorDecision) -> None:
+        self._connection.execute(
+            job_advice.update().where(job_advice.c.job_id == str(job_id)).values(
+                decision_choice=decision.choice, decision_comment=decision.comment,
+                decided_at=decision.decided_at.isoformat(),
+            )
+        )
 
 
 def _timestamp(value: datetime | None) -> str | None:
